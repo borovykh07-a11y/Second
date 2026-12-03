@@ -12,10 +12,12 @@ SECTION_NAME = "settings"
 MIN_ARGS_COUNT = 2
 MIN_DEPTH = 1
 MAX_DEPTH = 100
+INITIAL_DEPTH = 0
 EXIT_SUCCESS = 0
 EXIT_ERROR = 1
 REQUEST_TIMEOUT = 15
 HTTP_NOT_FOUND = 404
+PAIR_PARTS_COUNT = 2
 USER_AGENT = "DependencyGraphVisualizer/1.0 (MIREA Student Project)"
 CRATES_API_SUFFIX = "/api/v1/crates"
 
@@ -134,6 +136,45 @@ def parse_config(config_path):
     }
 
 
+def is_uppercase_latin_package(name):
+    return bool(name) and name.isalpha() and name.isupper() and name.isascii()
+
+
+def parse_test_repo_line(line, line_num):
+    if ":" not in line:
+        raise ValueError(
+            f"Test repo syntax error at line {line_num}: missing ':'"
+        )
+    parts = line.split(":", PAIR_PARTS_COUNT - 1)
+    pkg = parts[0].strip()
+    if not is_uppercase_latin_package(pkg):
+        raise ValueError(
+            f"Invalid test package name '{pkg}' at line {line_num}"
+        )
+    raw_deps = parts[1].replace(",", " ").split()
+    deps = []
+    for dep in raw_deps:
+        if not is_uppercase_latin_package(dep):
+            raise ValueError(
+                f"Invalid dependency '{dep}' at line {line_num}"
+            )
+        if dep not in deps:
+            deps.append(dep)
+    return pkg, deps
+
+
+def load_test_repository(file_path):
+    repo_graph = {}
+    with open(file_path, encoding="utf-8-sig") as handle:
+        for line_num, raw_line in enumerate(handle, start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            pkg, deps = parse_test_repo_line(stripped, line_num)
+            repo_graph[pkg] = deps
+    return repo_graph
+
+
 def create_ssl_context():
     context = ssl.create_default_context()
     context.check_hostname = False
@@ -141,13 +182,11 @@ def create_ssl_context():
     return context
 
 
-def build_cargo_deps_url(repo_url, package_name, version):
+def normalize_crates_base_url(repo_url):
     base = repo_url.rstrip("/")
     if not base.endswith(CRATES_API_SUFFIX):
         base = f"{base}{CRATES_API_SUFFIX}"
-    encoded_pkg = quote(package_name, safe="")
-    encoded_ver = quote(version, safe="")
-    return f"{base}/{encoded_pkg}/{encoded_ver}/dependencies"
+    return base
 
 
 def fetch_json_from_url(url):
@@ -177,51 +216,155 @@ def fetch_json_from_url(url):
         ) from exc
 
 
-def extract_cargo_dependencies(payload):
+def resolve_crate_version(base_url, crate_name, version_cache):
+    if crate_name in version_cache:
+        return version_cache[crate_name]
+    encoded_pkg = quote(crate_name, safe="")
+    url = f"{base_url}/{encoded_pkg}"
+    payload = fetch_json_from_url(url)
+    crate_info = payload.get("crate", {})
+    version = (
+        crate_info.get("default_version")
+        or crate_info.get("max_stable_version")
+        or crate_info.get("max_version")
+    )
+    if not version:
+        raise RuntimeError(f"Cannot resolve version for '{crate_name}'")
+    version_cache[crate_name] = version
+    return version
+
+
+def fetch_cargo_direct_deps(base_url, crate_name, version, deps_cache):
+    cache_key = (crate_name, version)
+    if cache_key in deps_cache:
+        return deps_cache[cache_key]
+    encoded_pkg = quote(crate_name, safe="")
+    encoded_ver = quote(version, safe="")
+    url = f"{base_url}/{encoded_pkg}/{encoded_ver}/dependencies"
+    payload = fetch_json_from_url(url)
     raw_deps = payload.get("dependencies")
     if not isinstance(raw_deps, list):
         raise RuntimeError("Malformed response: missing 'dependencies'")
-    dependencies = []
+    names = []
     for item in raw_deps:
         crate_id = item.get("crate_id")
-        if not crate_id:
+        kind = item.get("kind", "normal")
+        if not crate_id or kind == "dev":
             continue
-        dependencies.append(
-            {
-                "name": crate_id,
-                "req": item.get("req", "*"),
-                "kind": item.get("kind", "normal"),
-                "optional": bool(item.get("optional", False)),
-            }
+        if crate_id not in names:
+            names.append(crate_id)
+    deps_cache[cache_key] = names
+    return names
+
+
+def make_cargo_resolver(config):
+    base_url = normalize_crates_base_url(config["repository_url"])
+    root_name = config["package_name"]
+    root_version = config["package_version"]
+    version_cache = {root_name: root_version}
+    deps_cache = {}
+
+    def resolver(pkg_name):
+        version = resolve_crate_version(
+            base_url, pkg_name, version_cache
         )
-    return dependencies
-
-
-def get_direct_dependencies(config):
-    if config["test_repo_mode"]:
-        raise RuntimeError(
-            "Test repository mode will be supported in Stage 3"
+        return fetch_cargo_direct_deps(
+            base_url, pkg_name, version, deps_cache
         )
-    url = build_cargo_deps_url(
-        config["repository_url"],
-        config["package_name"],
-        config["package_version"],
-    )
-    payload = fetch_json_from_url(url)
-    return extract_cargo_dependencies(payload)
+
+    return resolver
 
 
-def print_dependencies(package_name, version, dependencies):
-    print(f"Direct dependencies for {package_name} ({version}):")
-    if not dependencies:
-        print("  (none)")
+def make_test_resolver(config):
+    repo_graph = load_test_repository(config["repository_url"])
+    root_name = config["package_name"]
+    if not is_uppercase_latin_package(root_name):
+        raise ValueError(
+            "In test mode 'package_name' must be uppercase Latin letters"
+        )
+    if root_name not in repo_graph:
+        raise ValueError(
+            f"Root package '{root_name}' not found in test repository"
+        )
+
+    def resolver(pkg_name):
+        return repo_graph.get(pkg_name, [])
+
+    return resolver
+
+
+def build_graph_dfs(
+    current_pkg,
+    depth,
+    max_depth,
+    resolver,
+    graph,
+    active_path,
+    cycles,
+    visited_depth,
+):
+    if current_pkg not in graph:
+        graph[current_pkg] = []
+    if depth >= max_depth:
         return
+    prev_depth = visited_depth.get(current_pkg)
+    if prev_depth is not None and prev_depth <= depth:
+        return
+    visited_depth[current_pkg] = depth
+    active_path.add(current_pkg)
+    dependencies = resolver(current_pkg)
+    graph[current_pkg] = list(dependencies)
     for dep in dependencies:
-        opt_tag = " [optional]" if dep["optional"] else ""
-        print(
-            f"  - {dep['name']} ({dep['req']}) "
-            f"[{dep['kind']}]{opt_tag}"
-        )
+        if dep in active_path:
+            cycle_edge = (current_pkg, dep)
+            if cycle_edge not in cycles:
+                cycles.append(cycle_edge)
+            continue
+        build_graph_dfs(
+            dep,
+            depth + 1,
+            max_depth,
+            resolver,
+            graph,
+            active_path,
+                cycles,
+                visited_depth,
+            )
+    active_path.remove(current_pkg)
+
+
+def analyze_dependencies(config):
+    resolver = (
+        make_test_resolver(config)
+        if config["test_repo_mode"]
+        else make_cargo_resolver(config)
+    )
+    graph = {}
+    cycles = []
+    build_graph_dfs(
+        config["package_name"],
+        INITIAL_DEPTH,
+        config["max_depth"],
+        resolver,
+        graph,
+        set(),
+        cycles,
+        {},
+    )
+    return graph, cycles
+
+
+def print_graph_summary(root_pkg, max_depth, graph, cycles):
+    print(f"Dependency graph for '{root_pkg}' (max_depth={max_depth}):")
+    for pkg, deps in graph.items():
+        deps_str = ", ".join(deps) if deps else "(none)"
+        print(f" {pkg} -> {deps_str}")
+    if cycles:
+        print("Detected cyclic dependencies:")
+        for src, dst in cycles:
+            print(f" {src} -> {dst}")
+    else:
+        print("Detected cyclic dependencies: none")
 
 
 def main():
@@ -232,14 +375,15 @@ def main():
     )
     try:
         config = parse_config(config_path)
-        dependencies = get_direct_dependencies(config)
+        graph, cycles = analyze_dependencies(config)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
-    print_dependencies(
+    print_graph_summary(
         config["package_name"],
-        config["package_version"],
-        dependencies,
+        config["max_depth"],
+        graph,
+        cycles,
     )
     sys.exit(EXIT_SUCCESS)
 
