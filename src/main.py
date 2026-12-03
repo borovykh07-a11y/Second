@@ -1,7 +1,11 @@
 import configparser
+import json
 import os
+import ssl
 import sys
-from urllib.parse import urlparse
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlparse
+from urllib.request import Request, urlopen
 
 DEFAULT_CONFIG_PATH = "config.ini"
 SECTION_NAME = "settings"
@@ -10,6 +14,10 @@ MIN_DEPTH = 1
 MAX_DEPTH = 100
 EXIT_SUCCESS = 0
 EXIT_ERROR = 1
+REQUEST_TIMEOUT = 15
+HTTP_NOT_FOUND = 404
+USER_AGENT = "DependencyGraphVisualizer/1.0 (MIREA Student Project)"
+CRATES_API_SUFFIX = "/api/v1/crates"
 
 REQUIRED_KEYS = (
     "package_name",
@@ -90,7 +98,7 @@ def validate_repository(repo_path, is_test_mode):
     parsed = urlparse(cleaned)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise ValueError(f"Invalid repository URL: '{cleaned}'")
-    return cleaned
+    return cleaned.rstrip("/")
 
 
 def load_raw_section(config_path):
@@ -98,7 +106,7 @@ def load_raw_section(config_path):
         raise FileNotFoundError(f"Config file not found: '{config_path}'")
     parser = configparser.ConfigParser()
     try:
-        parser.read(config_path, encoding="utf-8")
+        parser.read(config_path, encoding="utf-8-sig")
     except configparser.Error as exc:
         raise ValueError(f"INI syntax error: {exc}") from exc
     if SECTION_NAME not in parser:
@@ -126,9 +134,94 @@ def parse_config(config_path):
     }
 
 
-def print_config(config):
-    for key, value in config.items():
-        print(f"{key} = {value}")
+def create_ssl_context():
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return context
+
+
+def build_cargo_deps_url(repo_url, package_name, version):
+    base = repo_url.rstrip("/")
+    if not base.endswith(CRATES_API_SUFFIX):
+        base = f"{base}{CRATES_API_SUFFIX}"
+    encoded_pkg = quote(package_name, safe="")
+    encoded_ver = quote(version, safe="")
+    return f"{base}/{encoded_pkg}/{encoded_ver}/dependencies"
+
+
+def fetch_json_from_url(url):
+    request = Request(url, headers={"User-Agent": USER_AGENT})
+    context = create_ssl_context()
+    try:
+        with urlopen(
+            request, timeout=REQUEST_TIMEOUT, context=context
+        ) as response:
+            raw_data = response.read().decode("utf-8")
+            return json.loads(raw_data)
+    except HTTPError as exc:
+        if exc.code == HTTP_NOT_FOUND:
+            raise RuntimeError(
+                f"Package or version not found at '{url}'"
+            ) from exc
+        raise RuntimeError(
+            f"HTTP error {exc.code} fetching '{url}'"
+        ) from exc
+    except URLError as exc:
+        raise RuntimeError(
+            f"Network error fetching '{url}': {exc.reason}"
+        ) from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(
+            f"Invalid JSON response from '{url}'"
+        ) from exc
+
+
+def extract_cargo_dependencies(payload):
+    raw_deps = payload.get("dependencies")
+    if not isinstance(raw_deps, list):
+        raise RuntimeError("Malformed response: missing 'dependencies'")
+    dependencies = []
+    for item in raw_deps:
+        crate_id = item.get("crate_id")
+        if not crate_id:
+            continue
+        dependencies.append(
+            {
+                "name": crate_id,
+                "req": item.get("req", "*"),
+                "kind": item.get("kind", "normal"),
+                "optional": bool(item.get("optional", False)),
+            }
+        )
+    return dependencies
+
+
+def get_direct_dependencies(config):
+    if config["test_repo_mode"]:
+        raise RuntimeError(
+            "Test repository mode will be supported in Stage 3"
+        )
+    url = build_cargo_deps_url(
+        config["repository_url"],
+        config["package_name"],
+        config["package_version"],
+    )
+    payload = fetch_json_from_url(url)
+    return extract_cargo_dependencies(payload)
+
+
+def print_dependencies(package_name, version, dependencies):
+    print(f"Direct dependencies for {package_name} ({version}):")
+    if not dependencies:
+        print("  (none)")
+        return
+    for dep in dependencies:
+        opt_tag = " [optional]" if dep["optional"] else ""
+        print(
+            f"  - {dep['name']} ({dep['req']}) "
+            f"[{dep['kind']}]{opt_tag}"
+        )
 
 
 def main():
@@ -139,10 +232,15 @@ def main():
     )
     try:
         config = parse_config(config_path)
-    except (FileNotFoundError, ValueError) as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
+        dependencies = get_direct_dependencies(config)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
-    print_config(config)
+    print_dependencies(
+        config["package_name"],
+        config["package_version"],
+        dependencies,
+    )
     sys.exit(EXIT_SUCCESS)
 
 
