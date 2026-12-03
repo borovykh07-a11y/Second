@@ -325,8 +325,8 @@ def build_graph_dfs(
             depth + 1,
             max_depth,
             resolver,
-            graph,
-            active_path,
+                graph,
+                active_path,
                 cycles,
                 visited_depth,
             )
@@ -354,17 +354,35 @@ def analyze_dependencies(config):
     return graph, cycles
 
 
-def print_graph_summary(root_pkg, max_depth, graph, cycles):
-    print(f"Dependency graph for '{root_pkg}' (max_depth={max_depth}):")
-    for pkg, deps in graph.items():
-        deps_str = ", ".join(deps) if deps else "(none)"
-        print(f" {pkg} -> {deps_str}")
+def postorder_dfs(node, graph, visited, active_path, order):
+    if node in visited:
+        return
+    active_path.add(node)
+    for dep in graph.get(node, []):
+        if dep in active_path:
+            continue
+        postorder_dfs(dep, graph, visited, active_path, order)
+    active_path.remove(node)
+    visited.add(node)
+    order.append(node)
+
+
+def compute_load_order(root_pkg, graph):
+    visited = set()
+    order = []
+    postorder_dfs(root_pkg, graph, visited, set(), order)
+    return order
+
+
+def print_load_order(root_pkg, max_depth, load_order, cycles):
+    print(f"Dependency load order for '{root_pkg}' (max_depth={max_depth}):")
+    for idx, pkg in enumerate(load_order, start=1):
+        role = " (root)" if pkg == root_pkg else ""
+        print(f"  {idx}. {pkg}{role}")
     if cycles:
-        print("Detected cyclic dependencies:")
+        print("Note: cyclic edges broken during topological ordering:")
         for src, dst in cycles:
-            print(f" {src} -> {dst}")
-    else:
-        print("Detected cyclic dependencies: none")
+            print(f"  {src} -> {dst}")
 
 
 def main():
@@ -376,13 +394,14 @@ def main():
     try:
         config = parse_config(config_path)
         graph, cycles = analyze_dependencies(config)
+        load_order = compute_load_order(config["package_name"], graph)
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(EXIT_ERROR)
-    print_graph_summary(
+    print_load_order(
         config["package_name"],
         config["max_depth"],
-        graph,
+        load_order,
         cycles,
     )
     sys.exit(EXIT_SUCCESS)
